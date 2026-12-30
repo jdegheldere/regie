@@ -27,7 +27,7 @@ tailscale status >/dev/null 2>&1 || stop "Tailscale n'est pas connecté. Lance :
 dit "1/5  Fichiers"
 id regie >/dev/null 2>&1 || useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin regie
 install -d -m 755 "$APP" "$APP/web"; install -d -o regie -g regie -m 700 "$DATA"
-install -m 644 "$ICI/serveur.mjs" "$ICI/robot.mjs" "$APP/"; install -m 644 "$ICI"/web/* "$APP/web/"
+install -m 644 "$ICI/serveur.mjs" "$ICI/robot.mjs" "$ICI/push.mjs" "$APP/"; install -m 644 "$ICI"/web/* "$APP/web/"
 
 dit "2/5  Node.js"
 NODE=$(command -v node || true)
@@ -74,7 +74,7 @@ fi
 CLE="$CLE" MDP="$MDP" DEPOT="$DEPOT" F="$DATA/serveur.json" "$NODE" -e '
 const fs=require("fs"),c=require("crypto"),e=process.env,o=fs.existsSync(e.F)?JSON.parse(fs.readFileSync(e.F,"utf8")):{secrets:{}};
 const h=n=>c.randomBytes(n).toString("hex");
-o.depot??=e.DEPOT;o.cle_session??=h(32);o.ntfy??="https://ntfy.sh/regie-"+h(12);o.secrets.STORE_KEY??=h(32);
+o.depot??=e.DEPOT;o.cle_session??=h(32);o.secrets.STORE_KEY??=h(32);
 if(e.CLE)o.jeton=e.CLE.trim();
 if(e.MDP){o.sel=h(16);o.mdp=c.scryptSync(e.MDP,o.sel,32).toString("hex");o.cle_session=h(32)}
 fs.writeFileSync(e.F,JSON.stringify(o,null,2),{mode:0o600})'

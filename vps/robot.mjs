@@ -1,7 +1,7 @@
 // Robot de publication. Lancé par serveur.mjs dans un clone du dépôt privé.
 import { execFileSync } from 'node:child_process';
 import { createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -218,16 +218,10 @@ function chargerVideo(id) {
   } catch { throw new Error('Vidéo introuvable sur GitHub.'); } finally { rmSync(d, { recursive: true, force: true }); }
 }
 
-// Alerte par ntfy.sh, service public : ni titre ni texte dedans
+// Alertes : déposées dans un fichier, le serveur les envoie au téléphone
 const alertes = new Set();
 const prevenir = (genre, p) => alertes.add(`${genre} ${NOMS[p]}`);
-async function envoyerAlerte() {
-  if (!alertes.size) return;
-  if (!E.NTFY) return;
-  try {
-    await http(E.NTFY, { method: 'POST', headers: { Title: 'Regie video', Tags: 'movie_camera' }, body: [...alertes].join(', ') });
-  } catch (e) { console.log('Alerte impossible', e.status || ''); }
-}
+function envoyerAlerte() { if (alertes.size && E.ALERTE) writeFileSync(E.ALERTE, [...alertes].join(', ')); }
 
 async function publierTout(cfg, jetons) {
   const maintenant = Date.now();
@@ -280,4 +274,4 @@ async function publierTout(cfg, jetons) {
 const cfg = lire('config.json', {});
 const jetons = lireJetons();
 if (E.TACHE === 'connecter') await connecter(cfg, jetons);
-else try { await publierTout(cfg, jetons); } finally { await envoyerAlerte(); }
+else try { await publierTout(cfg, jetons); } finally { envoyerAlerte(); }
