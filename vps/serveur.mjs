@@ -1,7 +1,7 @@
 // Régie vidéo : sert l'app, relaie GitHub sans exposer la clé au téléphone, lance le robot. Aucune dépendance.
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, rmSync, readdirSync, mkdtempSync, appendFileSync, statSync, statfsSync, createReadStream } from 'node:fs';
 import { scryptSync, timingSafeEqual, createHmac, randomBytes } from 'node:crypto';
 import { creerCles, envoyer, admis } from './push.mjs';
 import { join, dirname } from 'node:path';
@@ -13,7 +13,7 @@ const PORT = Number(process.env.PORT || 8377);
 const GH = process.env.GITHUB_API_URL || 'https://api.github.com';
 const GIT = process.env.TEST_GIT || 'https://github.com/';
 const PERIODE = Number(process.env.PERIODE_S || 120) * 1000;
-const FCFG = join(DATA, 'serveur.json'), CLONE = join(DATA, 'depot'), FALERTE = join(DATA, 'alerte');
+const FCFG = join(DATA, 'serveur.json'), CLONE = join(DATA, 'depot'), FALERTE = join(DATA, 'alerte'), VIDEOS = join(DATA, 'videos');
 const cfg = JSON.parse(readFileSync(FCFG, 'utf8')); // depot, jeton, mdp, sel, cle_session, vapid, abonnements[], secrets{}
 const PERMIS = ['GOOGLE_CLIENT_SECRET', 'META_APP_SECRET', 'TIKTOK_CLIENT_SECRET', 'ZERNIO_API_KEY'];
 const journal = (...x) => console.log(...x);
@@ -48,6 +48,33 @@ async function synchro() {
     await lancer('git', ['reset', '-q', '--hard', 'FETCH_HEAD']);
   }
 }
+// copie locale de chaque vidéo : pour la regarder, et la garder une fois publiée
+const lireJson = f => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return {}; } };
+async function copier() {
+  const dp = join(CLONE, 'posts'); if (!existsSync(dp)) return; mkdirSync(VIDEOS, { recursive: true });
+  const ids = readdirSync(dp).filter(f => /^[\w-]+\.json$/.test(f)).map(f => f.slice(0, -5));
+  for (const f of readdirSync(VIDEOS)) if (!ids.includes(f)) rmSync(join(VIDEOS, f), { recursive: true, force: true }); // fiche supprimée
+  for (const id of ids) {
+    if (existsSync(join(VIDEOS, id)) || lireJson(join(CLONE, 'statuts', id + '.json')).nettoye) continue;
+    const d = statfsSync(DATA); if (d.bavail * d.bsize < 2e9) { journal('Moins de 2 Go libres : copie des vidéos suspendue'); return; }
+    const t = mkdtempSync(join(DATA, 'copie-'));
+    try {
+      await lancer('git', ['fetch', '-q', '--depth', '1', 'origin', `refs/heads/video/${id}`]);
+      await lancer('git', ['archive', '-o', join(t, 'v.tar'), 'FETCH_HEAD']); await lancer('tar', ['xf', join(t, 'v.tar'), '-C', t]);
+      const l = readdirSync(t).filter(f => f.startsWith('partie-')).sort(); if (!l.length) throw new Error('branche vide');
+      for (const f of l) appendFileSync(join(t, 'video'), readFileSync(join(t, f)));
+      renameSync(join(t, 'video'), join(VIDEOS, id));
+    } catch (e) { journal('Copie impossible', id, e.message); } finally { rmSync(t, { recursive: true, force: true }); }
+  }
+}
+function video(q, r, id) { // lecture par morceaux, pour pouvoir avancer dans la vidéo
+  const f = join(VIDEOS, id); if (!existsSync(f)) { r.writeHead(404, ENT); return r.end(); }
+  const n = statSync(f).size, t = lireJson(join(CLONE, 'posts', id + '.json')).type, m = /^bytes=(\d*)-(\d*)$/.exec(q.headers.range || '');
+  let de = 0, a = n - 1;
+  if (m && (m[1] || m[2])) { if (m[1]) { de = +m[1]; if (m[2]) a = Math.min(a, +m[2]); } else de = Math.max(0, n - +m[2]); if (de > a) { r.writeHead(416, { ...ENT, 'Content-Range': `bytes */${n}` }); return r.end(); } }
+  r.writeHead(m ? 206 : 200, { ...ENT, 'Cache-Control': 'private, max-age=3600', 'Content-Type': /^video\/[\w.-]+$/.test(t) ? t : 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': a - de + 1, ...(m && { 'Content-Range': `bytes ${de}-${a}/${n}` }) });
+  const s = createReadStream(f, { start: de, end: a }); s.on('error', () => r.destroy()); r.on('close', () => s.destroy()); s.pipe(r);
+}
 let file = Promise.resolve(), attente = false, arret = false, dernier = { quand: null, erreur: null }, menage = '';
 const env = { TEST_FB: 0, TEST_RUP: 0, TEST_TT: 0, TEST_GO: 0, TEST_YT: 0, TEST_ZE: 0, TEST_PAUSE: 0 };
 function passage(tache, infos) { // un seul robot à la fois
@@ -57,6 +84,7 @@ function passage(tache, infos) { // un seul robot à la fois
     if (arret) return;
     try {
       await synchro();
+      if (tache === 'publier') await copier();
       await lancer(process.execPath, [join(ICI, 'robot.mjs')], { env: { ...base, ...cfg.secrets, ...Object.fromEntries(Object.keys(env).filter(k => process.env[k]).map(k => [k, process.env[k]])),
         GITHUB_API_URL: GH, DEPOT: cfg.depot, DEPOT_TOKEN: cfg.jeton, ALERTE: FALERTE, TACHE: tache, OAUTH_CODE: infos ? JSON.stringify(infos) : '' } });
       const j = new Date().toISOString().slice(0, 10);
@@ -80,6 +108,8 @@ async function traiter(q, r) {
   const u = new URL(q.url, 'http://x'), m = q.method;
   const rep = (code, o, h = {}) => { r.writeHead(code, { ...ENT, 'Content-Type': 'application/json; charset=utf-8', ...h }); r.end(JSON.stringify(o)); };
   if (m === 'GET' && FICHIERS[u.pathname]) { const [f, t] = FICHIERS[u.pathname]; r.writeHead(200, { ...ENT, 'Content-Type': t }); return r.end(readFileSync(join(ICI, 'web', f))); }
+  const v = /^\/video\/([\w-]+)$/.exec(u.pathname);
+  if (v && m === 'GET') return session(q) ? video(q, r, v[1]) : rep(401, { message: 'Connecte-toi.' });
   if (!u.pathname.startsWith('/api/')) return rep(404, { message: 'Introuvable' });
   if (q.headers['x-regie'] !== '1') return rep(403, { message: 'Requête refusée' }); // un autre site ne peut pas poser cet en-tête
   if (u.pathname === '/api/entrer' && m === 'POST') {

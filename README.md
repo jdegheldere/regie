@@ -13,7 +13,7 @@ sudo bash regie/vps/installer.sh
 | Changer la clé GitHub | `sudo bash regie/vps/installer.sh --cle` |
 | Changer le mot de passe | `sudo bash regie/vps/installer.sh --mdp` |
 | Voir le journal | `sudo journalctl -u regie -f` |
-| Tout retirer | `sudo bash regie/vps/installer.sh --retirer` |
+| Tout retirer, copies des vidéos comprises | `sudo bash regie/vps/installer.sh --retirer` |
 
 Réglages et secrets : `/var/lib/regie`, lisibles par le seul service. Vidéos et planning : dépôt privé.
 

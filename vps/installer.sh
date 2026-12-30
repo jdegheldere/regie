@@ -3,7 +3,7 @@
 #   sudo bash installer.sh            installe, ou met à jour en gardant les réglages
 #   sudo bash installer.sh --cle      change la clé GitHub
 #   sudo bash installer.sh --mdp      change le mot de passe
-#   sudo bash installer.sh --retirer  enlève tout (tes vidéos restent sur GitHub)
+#   sudo bash installer.sh --retirer  enlève tout, y compris les copies des vidéos publiées
 set -euo pipefail
 DEPOT="${DEPOT:-jdegheldere/regie-videos}"
 PORT=8377; APP=/opt/regie; DATA=/var/lib/regie; UNIT=/etc/systemd/system/regie.service
