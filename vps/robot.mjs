@@ -1,5 +1,4 @@
-// Robot de publication. Tourne dans le dépôt public de l'app, sur un clone du dépôt privé.
-// Ses journaux sont publics : n'y écrire ni titre, ni texte, ni message d'erreur.
+// Robot de publication. Lancé par serveur.mjs dans un clone du dépôt privé.
 import { execFileSync } from 'node:child_process';
 import { createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, existsSync, rmSync } from 'node:fs';
@@ -47,7 +46,7 @@ async function ecrire(chemin, contenu, message) {
 }
 
 // ---------- jetons chiffrés (AES-256-GCM, clé dans le secret STORE_KEY) ----------
-const cle = () => { if (!E.STORE_KEY) throw new Error('Secret STORE_KEY absent : relance « Installer le robot » dans l’app.'); return createHash('sha256').update(E.STORE_KEY).digest(); };
+const cle = () => { if (!E.STORE_KEY) throw new Error('Secret STORE_KEY absent : relance installer.sh sur le VPS.'); return createHash('sha256').update(E.STORE_KEY).digest(); };
 function lireJetons() {
   if (!existsSync('jetons.enc')) return {};
   const b = Buffer.from(readFileSync('jetons.enc', 'utf8'), 'base64');
@@ -219,15 +218,14 @@ function chargerVideo(id) {
   } catch { throw new Error('Vidéo introuvable sur GitHub.'); } finally { rmSync(d, { recursive: true, force: true }); }
 }
 
-// Alerte sans détail, car le dépôt de l'app est public. Le bot GitHub l'écrit : c'est ce qui déclenche la notification.
+// Alerte par ntfy.sh, service public : ni titre ni texte dedans
 const alertes = new Set();
 const prevenir = (genre, p) => alertes.add(`${genre} ${NOMS[p]}`);
 async function envoyerAlerte() {
   if (!alertes.size) return;
-  const [moi, app] = E.GITHUB_REPOSITORY.split('/');
+  if (!E.NTFY) return;
   try {
-    await http(`${GH}/repos/${E.GITHUB_REPOSITORY}/issues`, { method: 'POST', headers: { Authorization: `Bearer ${E.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: `Régie : ${[...alertes].join(', ')}`, body: `@${moi} ouvre l’app, filtre « À traiter » : https://${moi}.github.io/${app}/` }) });
+    await http(E.NTFY, { method: 'POST', headers: { Title: 'Regie video', Tags: 'movie_camera' }, body: [...alertes].join(', ') });
   } catch (e) { console.log('Alerte impossible', e.status || ''); }
 }
 
@@ -265,7 +263,7 @@ async function publierTout(cfg, jetons) {
           if (st[p].etat === 'erreur') prevenir('échec', p);
         } catch (e) {
           st[p] = { etat: 'erreur', message: e.message, essai: relance, quand: quand() };
-          console.log('ERREUR', post.id, p);
+          console.log('ERREUR', post.id, p, e.message);
           prevenir('échec', p);
         }
         await sauver(`${p} ${st[p].etat}`);
@@ -283,5 +281,3 @@ const cfg = lire('config.json', {});
 const jetons = lireJetons();
 if (E.TACHE === 'connecter') await connecter(cfg, jetons);
 else try { await publierTout(cfg, jetons); } finally { await envoyerAlerte(); }
-// GitHub coupe la planification d'un dépôt public après 60 jours sans activité : on la réactive une fois par jour
-if (new Date().getUTCHours() === 4) await http(`${GH}/repos/${E.GITHUB_REPOSITORY}/actions/workflows/publication.yml/enable`, { method: 'PUT', headers: { Authorization: `Bearer ${E.DEPOT_TOKEN}`, Accept: 'application/vnd.github+json' } }).catch(() => {});

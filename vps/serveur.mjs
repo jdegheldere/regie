@@ -1,0 +1,108 @@
+// Régie vidéo : sert l'app, relaie GitHub sans exposer la clé au téléphone, lance le robot. Aucune dépendance.
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { scryptSync, timingSafeEqual, createHmac, randomBytes } from 'node:crypto';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ICI = dirname(fileURLToPath(import.meta.url));
+const DATA = process.env.REGIE_DATA || '/var/lib/regie';
+const PORT = Number(process.env.PORT || 8377);
+const GH = process.env.GITHUB_API_URL || 'https://api.github.com';
+const GIT = process.env.TEST_GIT || 'https://github.com/';
+const PERIODE = Number(process.env.PERIODE_S || 120) * 1000;
+const FCFG = join(DATA, 'serveur.json'), CLONE = join(DATA, 'depot');
+const cfg = JSON.parse(readFileSync(FCFG, 'utf8')); // depot, jeton, mdp, sel, cle_session, ntfy, secrets{}
+const PERMIS = ['GOOGLE_CLIENT_SECRET', 'META_APP_SECRET', 'TIKTOK_CLIENT_SECRET', 'ZERNIO_API_KEY'];
+const journal = (...x) => console.log(...x);
+function sauver() { const t = FCFG + '.tmp'; writeFileSync(t, JSON.stringify(cfg, null, 2), { mode: 0o600 }); renameSync(t, FCFG); }
+
+// ---------- robot ----------
+const envGit = { GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + Buffer.from('x-access-token:' + cfg.jeton).toString('base64') };
+const base = { PATH: process.env.PATH, HOME: DATA, LANG: 'C.UTF-8', TMPDIR: process.env.TMPDIR || '/tmp', ...envGit };
+const lancer = (cmd, args, opt = {}) => new Promise((ok, ko) => {
+  const p = spawn(cmd, args, { cwd: CLONE, env: base, stdio: ['ignore', 'pipe', 'pipe'], timeout: 90 * 60000, ...opt }); let err = '';
+  p.stdout.on('data', d => process.stdout.write(d)); p.stderr.on('data', d => { err = (err + d).slice(-600); });
+  p.on('error', ko); p.on('close', c => c ? ko(new Error(`${cmd} ${args[0]} : ${err.trim() || 'code ' + c}`)) : ok());
+});
+async function synchro() {
+  if (!existsSync(join(CLONE, '.git'))) {
+    rmSync(CLONE, { recursive: true, force: true }); mkdirSync(CLONE, { recursive: true });
+    await lancer('git', ['clone', '-q', '--depth', '1', '--single-branch', `${GIT}${cfg.depot}.git`, '.']);
+  } else {
+    await lancer('git', ['fetch', '-q', '--depth', '1', 'origin', 'HEAD']);
+    await lancer('git', ['reset', '-q', '--hard', 'FETCH_HEAD']);
+  }
+}
+let file = Promise.resolve(), attente = false, arret = false, dernier = { quand: null, erreur: null }, menage = '';
+const env = { TEST_FB: 0, TEST_RUP: 0, TEST_TT: 0, TEST_GO: 0, TEST_YT: 0, TEST_ZE: 0, TEST_PAUSE: 0 };
+function passage(tache, infos) { // un seul robot à la fois
+  if (tache === 'publier') { if (attente) return; attente = true; }
+  file = file.then(async () => {
+    if (tache === 'publier') attente = false;
+    if (arret) return;
+    try {
+      await synchro();
+      await lancer(process.execPath, [join(ICI, 'robot.mjs')], { env: { ...base, ...cfg.secrets, ...Object.fromEntries(Object.keys(env).filter(k => process.env[k]).map(k => [k, process.env[k]])),
+        GITHUB_API_URL: GH, DEPOT: cfg.depot, DEPOT_TOKEN: cfg.jeton, NTFY: cfg.ntfy, TACHE: tache, OAUTH_CODE: infos ? JSON.stringify(infos) : '' } });
+      const j = new Date().toISOString().slice(0, 10);
+      if (menage !== j) { menage = j; await lancer('git', ['reflog', 'expire', '--expire=now', '--all']); await lancer('git', ['gc', '-q', '--prune=now']); }
+      dernier = { quand: new Date().toISOString(), erreur: null };
+    } catch (e) { dernier = { quand: new Date().toISOString(), erreur: e.message.slice(0, 300) }; journal('Passage en échec :', e.message); }
+  });
+}
+
+// ---------- accès ----------
+const signer = x => createHmac('sha256', cfg.cle_session).update(x).digest('base64url');
+const egal = (a, b) => { a = Buffer.from(a); b = Buffer.from(b); return a.length === b.length && timingSafeEqual(a, b); };
+const session = q => { const m = /(?:^|;\s*)regie=(\d+)\.([\w-]+)/.exec(q.headers.cookie || ''); return !!m && Number(m[1]) > Date.now() && egal(m[2], signer(m[1])); };
+let rates = [];
+const corps = (q, max) => new Promise((ok, ko) => { const l = []; let n = 0; q.on('data', c => { n += c.length; if (n > max) { ko(Object.assign(new Error('Trop volumineux'), { code: 413 })); q.destroy(); } else l.push(c); }); q.on('end', () => ok(Buffer.concat(l))); q.on('error', ko); });
+const ENT = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' };
+const FICHIERS = { '/': ['index.html', 'text/html; charset=utf-8'], '/index.html': ['index.html', 'text/html; charset=utf-8'], '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'], '/icone.png': ['icone.png', 'image/png'] };
+
+async function traiter(q, r) {
+  const u = new URL(q.url, 'http://x'), m = q.method;
+  const rep = (code, o, h = {}) => { r.writeHead(code, { ...ENT, 'Content-Type': 'application/json; charset=utf-8', ...h }); r.end(JSON.stringify(o)); };
+  if (m === 'GET' && FICHIERS[u.pathname]) { const [f, t] = FICHIERS[u.pathname]; r.writeHead(200, { ...ENT, 'Content-Type': t }); return r.end(readFileSync(join(ICI, 'web', f))); }
+  if (!u.pathname.startsWith('/api/')) return rep(404, { message: 'Introuvable' });
+  if (q.headers['x-regie'] !== '1') return rep(403, { message: 'Requête refusée' }); // un autre site ne peut pas poser cet en-tête
+  if (u.pathname === '/api/entrer' && m === 'POST') {
+    rates = rates.filter(t => t > Date.now() - 15 * 60000);
+    if (rates.length >= 10) return rep(429, { message: 'Trop d’essais. Attends 15 minutes.' });
+    const { mdp } = JSON.parse((await corps(q, 4096)).toString() || '{}');
+    if (typeof mdp !== 'string' || !egal(scryptSync(mdp, cfg.sel, 32).toString('hex'), cfg.mdp)) { rates.push(Date.now()); return rep(401, { message: 'Mot de passe incorrect.' }); }
+    const fin = String(Date.now() + 90 * 86400000);
+    return rep(200, { ok: true }, { 'Set-Cookie': `regie=${fin}.${signer(fin)}; Path=/; Max-Age=7776000; HttpOnly; SameSite=Lax${process.env.TEST_HTTP ? '' : '; Secure'}` });
+  }
+  if (!session(q)) return rep(401, { message: 'Connecte-toi.' });
+  if (u.pathname === '/api/sortir' && m === 'POST') return rep(200, {}, { 'Set-Cookie': 'regie=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax' });
+  if (u.pathname === '/api/etat' && m === 'GET') return rep(200, { depot: cfg.depot, ntfy: cfg.ntfy, dernier });
+  if (u.pathname === '/api/lancer' && m === 'POST') { passage('publier'); return rep(202, {}); }
+  if (u.pathname === '/api/alerte' && m === 'POST') { const x = await fetch(cfg.ntfy, { method: 'POST', headers: { Title: 'Regie video' }, body: 'Les notifications marchent.' }); return x.ok ? rep(200, {}) : rep(502, { message: 'ntfy.sh ne répond pas.' }); }
+  if (u.pathname === '/api/connecter' && m === 'POST') { passage('connecter', JSON.parse((await corps(q, 65536)).toString())); return rep(202, {}); }
+  const s = /^\/api\/secret\/(\w+)$/.exec(u.pathname);
+  if (s && m === 'PUT') {
+    if (!PERMIS.includes(s[1])) return rep(400, { message: 'Nom inconnu' });
+    const { valeur } = JSON.parse((await corps(q, 65536)).toString()); if (typeof valeur !== 'string' || !valeur) return rep(400, { message: 'Valeur vide' });
+    cfg.secrets[s[1]] = valeur; sauver(); return rep(200, {});
+  }
+  if (u.pathname.startsWith('/api/gh')) { // relais limité au dépôt des vidéos
+    const c = u.pathname.slice(7); let cible;
+    if (c === '/graphql' && m === 'POST') cible = '/graphql';
+    else if (/^(\/(contents|git)\/[\w.\/-]+)?$/.test(c) && !c.includes('..')) cible = `/repos/${cfg.depot}${c}`;
+    else return rep(403, { message: 'Chemin non autorisé' });
+    const x = await fetch(GH + cible, { method: m, body: ['POST', 'PUT', 'DELETE', 'PATCH'].includes(m) ? await corps(q, 24 * 1048576) : undefined, headers: { Authorization: `Bearer ${cfg.jeton}`, 'User-Agent': 'regie-video', Accept: q.headers.accept?.includes('raw') ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'Content-Type': 'application/json' } });
+    const b = Buffer.from(await x.arrayBuffer());
+    // un 401 de GitHub ne doit pas passer pour une session expirée
+    if (x.status === 401) return rep(502, { message: 'La clé GitHub du VPS est refusée ou expirée. Relance installer.sh pour la changer.' });
+    r.writeHead(x.status, { ...ENT, 'Content-Type': x.status === 204 ? 'text/plain' : x.headers.get('content-type')?.includes('json') ? 'application/json; charset=utf-8' : 'application/octet-stream' }); return r.end(x.status === 204 ? undefined : b);
+  }
+  rep(404, { message: 'Introuvable' });
+}
+http.createServer((q, r) => traiter(q, r).catch(e => { if (!e.code) journal('Erreur', e.message); if (!r.headersSent) { r.writeHead(e.code === 413 ? 413 : 500, { ...ENT, 'Content-Type': 'application/json' }); r.end(JSON.stringify({ message: e.code === 413 ? e.message : 'Erreur du serveur' })); } }))
+  .listen(PORT, '127.0.0.1', () => journal(`Régie prête sur 127.0.0.1:${PORT}`));
+// mise à jour ou redémarrage : on laisse finir la publication en cours
+process.on('SIGTERM', () => { arret = true; file.finally(() => process.exit(0)); });
+passage('publier'); setInterval(() => passage('publier'), PERIODE);
