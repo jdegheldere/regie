@@ -1,0 +1,38 @@
+name: Publication
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      tache:
+        description: publier ou connecter
+        default: publier
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: publication
+  cancel-in-progress: false
+jobs:
+  robot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Publier
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEPOT: ${{ secrets.DEPOT }}
+          DEPOT_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+          TACHE: ${{ inputs.tache || 'publier' }}
+          STORE_KEY: ${{ secrets.STORE_KEY }}
+          OAUTH_CODE: ${{ secrets.OAUTH_CODE }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
+          ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
+          TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
+        run: |
+          if [ -z "$DEPOT_TOKEN" ]; then echo "Robot pas encore installé depuis l'app."; exit 0; fi
+          git clone -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" app
+          git clone -q --depth 1 "https://x-access-token:${DEPOT_TOKEN}@github.com/${DEPOT}.git" depot
+          cd depot
+          node ../app/robot/publier.mjs
