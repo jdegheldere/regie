@@ -83,11 +83,11 @@ async function connecter(cfg, jetons) {
       jetons.meta = { pages: j.data.map(p => ({ id: p.id, nom: p.name, token: p.access_token, ig: p.instagram_business_account?.id })) };
       etat.meta = { ok: true, nom: j.data[0].name, pages: j.data.map(p => ({ id: p.id, nom: p.name, instagram: p.instagram_business_account?.username || null })) };
     } else if (plateforme === 'zernio') {
-      const { j } = await zernio('/accounts?platform=tiktok');
-      const l = (j.data || []).filter(c => c.platform === 'tiktok').map(c => ({ id: c.id, nom: c.username || c.displayName || c.id }));
-      if (!l.length) throw new Error('La clé marche, mais aucun compte TikTok n’est relié dans Zernio. Ajoute-le là-bas puis recommence.');
+      const { j } = await zernio('/accounts?platform=tiktok,instagram,facebook&limit=100');
+      const l = (j.data || []).filter(c => ['tiktok', 'instagram', 'facebook'].includes(c.platform) && c.status !== 'disconnected' && c.status !== 'parked').map(c => ({ id: c.id, pf: c.platform, nom: c.username || c.displayName || c.id }));
+      if (!l.length) throw new Error('La clé marche, mais aucun compte n’est relié dans Zernio. Ajoute-le là-bas puis recommence.');
       jetons.zernio = { comptes: l };
-      etat.zernio = { ok: true, nom: '@' + l[0].nom.replace(/^@/, ''), comptes: l };
+      etat.zernio = { ok: true, nom: [...new Set(l.map(c => NOMS[c.pf]))].join(', '), comptes: l };
     } else throw new Error('Plateforme inconnue');
     await sauverJetons(jetons);
   } catch (e) { etat[plateforme || 'inconnue'] = { ok: false, message: e.message }; }
@@ -107,29 +107,34 @@ const page = (cfg, jetons) => {
 };
 const envoiMeta = (url, token, video) => http(url, { method: 'POST', headers: { Authorization: `OAuth ${token}`, offset: '0', file_size: String(video.length), 'Content-Type': 'application/octet-stream' }, body: video });
 
-// TikTok en public passe par Zernio, dont l'app est autorisée par TikTok
+// Zernio : service tiers dont les apps sont déjà autorisées par TikTok et Meta
 const zernio = (chemin, method = 'GET', body, cleUnique) => {
   if (!E.ZERNIO_API_KEY) throw new Error('Clé Zernio absente (Réglages).');
   return http(ZE + chemin, { method, headers: { Authorization: `Bearer ${E.ZERNIO_API_KEY}`, ...(body && { 'Content-Type': 'application/json' }), ...(cleUnique && { 'Idempotency-Key': cleUnique }) }, body: body && JSON.stringify(body) });
 };
-async function tiktokZernio(post, video, cfg, jetons) {
-  const l = jetons.zernio?.comptes; if (!l?.length) throw new Error('Zernio non connecté (Réglages).');
-  const compte = (l.find(c => c.id === cfg.zernio_compte) || l[0]).id;
+const OPTIONS = {
+  tiktok: p => ({ privacyLevel: 'PUBLIC_TO_EVERYONE', allowComment: true, allowDuet: true, allowStitch: true, contentPreviewConfirmed: true, expressConsentGiven: true, ...(p.ia && { videoMadeWithAi: true }) }),
+  instagram: () => ({ shareToFeed: true }), // une vidéo seule devient un Reel
+  facebook: p => ({ contentType: 'reel', title: titre(p), ...(p.ia && { isAiGenerated: true }) }),
+};
+async function parZernio(ou, post, video, cfg, jetons) {
+  const l = (jetons.zernio?.comptes || []).filter(c => (c.pf || 'tiktok') === ou); if (!l.length) throw new Error(`Aucun compte ${NOMS[ou]} connecté par Zernio (Réglages).`);
+  const compte = (l.find(c => c.id === (cfg.zernio_comptes?.[ou] || cfg.zernio_compte)) || l[0]).id;
   const type = post.type || 'video/mp4';
   const { j: u } = await zernio('/media/uploads', 'POST', { filename: `${post.id}.mp4`, contentType: type, size: video.length });
   await http(u.uploadUrl, { method: 'PUT', headers: { 'Content-Type': type }, body: video });
   const { j: fin } = await zernio(`/media/uploads/${u.id}/complete`, 'POST');
   const { j: p } = await zernio('/posts', 'POST', {
-    content: texte(post, 'tiktok').slice(0, 2200), mediaItems: [{ type: 'video', url: fin.url || u.url }], publishNow: true,
-    platforms: [{ platform: 'tiktok', accountId: compte, platformOptions: { privacyLevel: 'PUBLIC_TO_EVERYONE', allowComment: true, allowDuet: true, allowStitch: true, contentPreviewConfirmed: true, expressConsentGiven: true, ...(post.ia && { videoMadeWithAi: true }) } }],
-  }, `regie-${post.id}-${post.relances?.tiktok || 0}`);
+    content: texte(post, ou).slice(0, 2200), mediaItems: [{ type: 'video', url: fin.url || u.url }], publishNow: true,
+    platforms: [{ platform: ou, accountId: compte, platformOptions: OPTIONS[ou](post) }],
+  }, `regie-${ou === 'tiktok' ? '' : ou + '-'}${post.id}-${post.relances?.[ou] || 0}`);
   for (let n = 0; n < 36; n++) {
     await dodo(PAUSE);
-    let t; try { t = (await zernio('/posts/' + p.id)).j.platforms?.find(x => x.platform === 'tiktok'); } catch { continue; }
-    if (['failed', 'cancelled'].includes(t?.status)) throw new Error('TikTok a refusé la vidéo : ' + (t.error?.message || (typeof t.error === 'string' && t.error) || 'voir zernio.com'));
+    let t; try { t = (await zernio('/posts/' + p.id)).j.platforms?.find(x => x.platform === ou); } catch { continue; }
+    if (['failed', 'cancelled'].includes(t?.status)) throw new Error(`${NOMS[ou]} a refusé la vidéo : ` + (t.error?.message || (typeof t.error === 'string' && t.error) || 'voir zernio.com'));
     if (t?.status === 'published') return { etat: 'publie', url: t.platformPostUrl || undefined };
   }
-  return { etat: 'publie', message: 'Envoyée à Zernio, pas encore confirmée. Vérifie sur TikTok.' };
+  return { etat: 'publie', message: `Envoyée à Zernio, pas encore confirmée. Vérifie sur ${NOMS[ou]}.` };
 }
 
 const PUBLIER = {
@@ -150,6 +155,7 @@ const PUBLIER = {
   },
 
   async facebook(post, video, cfg, jetons) {
+    if (cfg.modes?.facebook === 'zernio') return parZernio('facebook', post, video, cfg, jetons);
     const p = page(cfg, jetons);
     const { j: s } = await http(`${FB}/${p.id}/video_reels`, form({ upload_phase: 'start', access_token: p.token }));
     await envoiMeta(s.upload_url, p.token, video);
@@ -166,6 +172,7 @@ const PUBLIER = {
   },
 
   async instagram(post, video, cfg, jetons) {
+    if (cfg.modes?.instagram === 'zernio') return parZernio('instagram', post, video, cfg, jetons);
     const p = page(cfg, jetons);
     if (!p.ig) throw new Error('Aucun compte Instagram pro relié à cette Page Facebook.');
     const { j: c } = await http(`${FB}/${p.ig}/media`, form({ media_type: 'REELS', upload_type: 'resumable', caption: texte(post, 'instagram').slice(0, 2200), share_to_feed: 'true', access_token: p.token }));
@@ -183,7 +190,7 @@ const PUBLIER = {
   },
 
   async tiktok(post, video, cfg, jetons) {
-    if (cfg.modes?.tiktok === 'auto') return tiktokZernio(post, video, cfg, jetons);
+    if (cfg.modes?.tiktok === 'auto') return parZernio('tiktok', post, video, cfg, jetons);
     if (!jetons.tiktok) throw new Error('TikTok non connecté (Réglages).');
     const { j: a } = await http(`${TT}/oauth/token/`, form({ grant_type: 'refresh_token', refresh_token: jetons.tiktok.refresh, client_key: cfg.tiktok_client_key, client_secret: E.TIKTOK_CLIENT_SECRET }));
     if (!a.access_token) throw new Error(a.error_description || 'Connexion TikTok expirée : reconnecte le compte.');
