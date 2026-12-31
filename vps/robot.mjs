@@ -1,6 +1,6 @@
 // Robot de publication. Lancé par serveur.mjs dans un clone du dépôt privé.
 import { execFileSync } from 'node:child_process';
-import { createHash, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createHash, createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -110,7 +110,7 @@ const envoiMeta = (url, token, video) => http(url, { method: 'POST', headers: { 
 // Zernio : service tiers dont les apps sont déjà autorisées par TikTok et Meta
 const zernio = (chemin, method = 'GET', body, cleUnique) => {
   if (!E.ZERNIO_API_KEY) throw new Error('Clé Zernio absente (Réglages).');
-  return http(ZE + chemin, { method, headers: { Authorization: `Bearer ${E.ZERNIO_API_KEY}`, ...(body && { 'Content-Type': 'application/json' }), ...(cleUnique && { 'Idempotency-Key': cleUnique }) }, body: body && JSON.stringify(body) });
+  return http(ZE + chemin, { method, headers: { Authorization: `Bearer ${E.ZERNIO_API_KEY}`, ...(body && { 'Content-Type': 'application/json' }), ...(method !== 'GET' && { 'Idempotency-Key': cleUnique || randomUUID() }) }, body: body && JSON.stringify(body) });
 };
 const OPTIONS = {
   tiktok: p => ({ privacyLevel: 'PUBLIC_TO_EVERYONE', allowComment: true, allowDuet: true, allowStitch: true, contentPreviewConfirmed: true, expressConsentGiven: true, ...(p.ia && { videoMadeWithAi: true }) }),
